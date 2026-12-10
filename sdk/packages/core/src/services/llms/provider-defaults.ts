@@ -3,6 +3,7 @@
 import * as Llms from "@cline/llms";
 import {
 	fetchModelIdsFromSource,
+	fetchModelSourcePayload,
 	resolveModelsSourceUrl,
 } from "../providers/model-source";
 import type {
@@ -11,6 +12,10 @@ import type {
 	ProviderCapability,
 	ProviderConfig,
 } from "./provider-settings";
+import {
+	parseVercelAiGatewayAccountModels,
+	VERCEL_AI_GATEWAY_ACCOUNT_MODELS_URL,
+} from "./vercel-ai-gateway-models";
 
 export interface BuiltInProviderManifest {
 	id: string;
@@ -147,6 +152,7 @@ async function mergeKnownModels(
 	liveModels: Record<string, ModelInfo> = {},
 	privateModels: Record<string, ModelInfo> = {},
 	publicModels: Record<string, ModelInfo> = {},
+	accountModels: Record<string, ModelInfo> = {},
 	userKnownModels: Record<string, ModelInfo> = {},
 ): Promise<Record<string, ModelInfo>> {
 	if (providerId === "litellm") {
@@ -196,6 +202,7 @@ async function mergeKnownModels(
 		};
 	}
 	const knownModelsWithoutUserOverrides = Llms.sortModelsByReleaseDate({
+		...accountModels,
 		...generated,
 		...defaultKnownModels,
 		...liveModels,
@@ -679,6 +686,72 @@ export function isPrivateModelCatalogProvider(providerId: string): boolean {
 	return Object.hasOwn(PRIVATE_PROVIDER_MODEL_FETCHERS, providerId);
 }
 
+const ACCOUNT_MODEL_SOURCES: Record<
+	string,
+	{ url: string; parse: (payload: unknown) => Record<string, ModelInfo> }
+> = {
+	"vercel-ai-gateway": {
+		url: VERCEL_AI_GATEWAY_ACCOUNT_MODELS_URL,
+		parse: parseVercelAiGatewayAccountModels,
+	},
+};
+
+async function getAccountProviderModels(
+	providerId: string,
+	modelCatalog: ModelCatalogConfig | undefined,
+	config: ProviderConfig,
+): Promise<Record<string, ModelInfo>> {
+	const source = ACCOUNT_MODEL_SOURCES[providerId];
+	const apiKey = resolveAuthToken(config);
+	if (!source || !apiKey) {
+		return {};
+	}
+	const defaultBaseUrl =
+		Llms.MODEL_COLLECTIONS_BY_PROVIDER_ID[providerId]?.provider.baseUrl;
+	const sourceUrl = resolveModelsSourceUrl(
+		config.baseUrl,
+		defaultBaseUrl,
+		source.url,
+	);
+	if (!sourceUrl) {
+		return {};
+	}
+	const cacheTtlMs =
+		modelCatalog?.cacheTtlMs ?? DEFAULT_PRIVATE_MODELS_CACHE_TTL_MS;
+	const cacheKey = `${resolvePublicCacheKey(providerId, config)}:${sourceUrl}`;
+	const now = Date.now();
+
+	const cached = PRIVATE_MODELS_CACHE.get(cacheKey);
+	if (cached && cached.expiresAt > now) {
+		return cached.data;
+	}
+
+	const inFlight = PRIVATE_MODELS_IN_FLIGHT.get(cacheKey);
+	if (inFlight) {
+		return inFlight;
+	}
+
+	const request = fetchModelSourcePayload(sourceUrl, {
+		baseUrl: normalizeBaseUrl(config.baseUrl) || defaultBaseUrl,
+		apiKey,
+		headers: config.headers,
+	})
+		.then((payload) => {
+			const data = source.parse(payload);
+			PRIVATE_MODELS_CACHE.set(cacheKey, {
+				data,
+				expiresAt: now + cacheTtlMs,
+			});
+			return data;
+		})
+		.finally(() => {
+			PRIVATE_MODELS_IN_FLIGHT.delete(cacheKey);
+		});
+
+	PRIVATE_MODELS_IN_FLIGHT.set(cacheKey, request);
+	return request;
+}
+
 const PUBLIC_MODELS_CACHE = new Map<
 	string,
 	{ data: Record<string, ModelInfo>; expiresAt: number }
@@ -987,12 +1060,21 @@ export async function resolveProviderConfig(
 					return {};
 				})
 			: {};
+		const accountModels = config
+			? await getAccountProviderModels(providerId, modelCatalog, config).catch(
+					(error: unknown) => {
+						if (modelCatalog?.failOnError) throw error;
+						return {};
+					},
+				)
+			: {};
 		const knownModels = await mergeKnownModels(
 			providerId,
 			defaults.knownModels,
 			liveModels,
 			privateModels,
 			publicModels,
+			accountModels,
 			config?.knownModels,
 		);
 

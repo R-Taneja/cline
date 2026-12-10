@@ -7,6 +7,7 @@ import {
 	isPrivateModelCatalogProvider,
 	resolveProviderConfig,
 } from "./provider-defaults";
+import type { ModelInfo, ProviderConfig } from "./provider-settings";
 
 afterEach(() => {
 	clearLiveModelsCatalogCache();
@@ -951,5 +952,226 @@ describe("resolveProviderConfig", () => {
 		);
 		expect(resolved?.knownModels?.["gpt-5.4"]).toBeUndefined();
 		expect(resolved?.knownModels?.["gpt-5.4-nano"]).toBeUndefined();
+	});
+});
+
+describe("Vercel AI Gateway account models", () => {
+	const accountModelsUrl =
+		"https://ai-gateway.vercel.sh/coding-agent/v1/models";
+	const catalogModelId = "anthropic/claude-sonnet-4.6";
+	const teamRows = [
+		{
+			id: "vmc/team-alias",
+			object: "model",
+			owned_by: "virtual",
+			type: "language",
+			kind: "alias",
+			model_slug: "openai/gpt-5-nano",
+			context_window: 400_000,
+			max_tokens: 128_000,
+			tags: ["tool-use", "reasoning"],
+		},
+		{
+			id: "router/team-router",
+			object: "model",
+			owned_by: "router",
+			type: "language",
+			kind: "router",
+			models: ["openai/gpt-oss-120b", "openai/gpt-4o-mini"],
+			context_window: 128_000,
+			max_tokens: 16_384,
+			tags: ["tool-use"],
+		},
+		{
+			id: "vmc/unproven-alias",
+			object: "model",
+			owned_by: "virtual",
+			type: "virtual",
+			kind: "alias",
+			model_slug: "openai/text-embedding-3-small",
+		},
+		{
+			id: catalogModelId,
+			object: "model",
+			owned_by: "vercel",
+			type: "language",
+			kind: "router",
+			name: "Gateway copy",
+			context_window: 1,
+		},
+		{
+			id: "openai/o1",
+			object: "model",
+			owned_by: "openai",
+			type: "language",
+			context_window: 200_000,
+			tags: ["tool-use", "reasoning"],
+		},
+	];
+
+	function stubFetch(response: () => Response) {
+		const fetchMock = vi.fn(
+			async (_input: string | URL | Request, _init?: RequestInit) => response(),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+		return fetchMock;
+	}
+
+	function gatewayConfig(
+		overrides: Partial<ProviderConfig> = {},
+	): ProviderConfig {
+		return {
+			providerId: "vercel-ai-gateway",
+			modelId: "",
+			apiKey: "gateway-key",
+			...overrides,
+		};
+	}
+
+	async function catalogModels(): Promise<Record<string, ModelInfo>> {
+		const resolved = await resolveProviderConfig("vercel-ai-gateway");
+		return resolved?.knownModels ?? {};
+	}
+
+	it("adds the team's language rows when an API key is configured", async () => {
+		const catalog = await catalogModels();
+		const fetchMock = stubFetch(() =>
+			Response.json({ object: "list", data: teamRows }),
+		);
+
+		const resolved = await resolveProviderConfig(
+			"vercel-ai-gateway",
+			{ cacheTtlMs: 0 },
+			gatewayConfig(),
+		);
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [url, init] = fetchMock.mock.calls[0] ?? [];
+		expect(url).toBe(accountModelsUrl);
+		expect(new Headers(init?.headers).get("authorization")).toBe(
+			"Bearer gateway-key",
+		);
+		expect(init?.redirect).toBe("error");
+		expect(resolved?.knownModels?.["vmc/team-alias"]).toEqual(
+			expect.objectContaining({
+				name: "vmc/team-alias",
+				contextWindow: 400_000,
+				maxInputTokens: 400_000,
+				maxTokens: 128_000,
+				capabilities: ["tools", "reasoning"],
+			}),
+		);
+		expect(resolved?.knownModels?.["router/team-router"]).toEqual(
+			expect.objectContaining({
+				contextWindow: 128_000,
+				maxTokens: 16_384,
+			}),
+		);
+		expect(resolved?.knownModels?.["vmc/unproven-alias"]).toBeUndefined();
+		expect(catalog["openai/o1"]).toBeUndefined();
+		expect(resolved?.knownModels?.["openai/o1"]).toBeUndefined();
+		expect(Object.keys(resolved?.knownModels ?? {})).toHaveLength(
+			Object.keys(catalog).length + 2,
+		);
+	});
+
+	it("keeps catalog metadata when an account row reuses a catalog id", async () => {
+		const catalog = await catalogModels();
+		expect(catalog[catalogModelId]).toBeDefined();
+		stubFetch(() => Response.json({ object: "list", data: teamRows }));
+
+		const resolved = await resolveProviderConfig(
+			"vercel-ai-gateway",
+			{ cacheTtlMs: 0 },
+			gatewayConfig(),
+		);
+
+		expect(resolved?.knownModels?.["vmc/team-alias"]).toBeDefined();
+		expect(resolved?.knownModels?.[catalogModelId]).toEqual(
+			catalog[catalogModelId],
+		);
+	});
+
+	it("does not query the account list without an API key", async () => {
+		const catalog = await catalogModels();
+		const fetchMock = stubFetch(() =>
+			Response.json({ object: "list", data: teamRows }),
+		);
+
+		const resolved = await resolveProviderConfig(
+			"vercel-ai-gateway",
+			{ cacheTtlMs: 0 },
+			gatewayConfig({ apiKey: undefined }),
+		);
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(Object.keys(resolved?.knownModels ?? {})).toEqual(
+			Object.keys(catalog),
+		);
+	});
+
+	it("does not query the account list for other providers", async () => {
+		const fetchMock = stubFetch(() =>
+			Response.json({ object: "list", data: teamRows }),
+		);
+
+		const resolved = await resolveProviderConfig(
+			"openrouter",
+			{ cacheTtlMs: 0 },
+			{ providerId: "openrouter", modelId: "", apiKey: "openrouter-key" },
+		);
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(resolved?.knownModels?.["vmc/team-alias"]).toBeUndefined();
+	});
+
+	it("falls back to the catalog when the account list fails", async () => {
+		const catalog = await catalogModels();
+		stubFetch(() => new Response("unauthorized", { status: 401 }));
+
+		const resolved = await resolveProviderConfig(
+			"vercel-ai-gateway",
+			{ cacheTtlMs: 0, failOnError: false },
+			gatewayConfig(),
+		);
+
+		expect(Object.keys(resolved?.knownModels ?? {})).toEqual(
+			Object.keys(catalog),
+		);
+	});
+
+	it("queries the configured base URL's origin", async () => {
+		const fetchMock = stubFetch(() =>
+			Response.json({ object: "list", data: teamRows }),
+		);
+
+		const resolved = await resolveProviderConfig(
+			"vercel-ai-gateway",
+			{ cacheTtlMs: 0 },
+			gatewayConfig({ baseUrl: "https://gateway-proxy.example/v1" }),
+		);
+
+		const [url, init] = fetchMock.mock.calls[0] ?? [];
+		expect(url).toBe("https://gateway-proxy.example/coding-agent/v1/models");
+		expect(new Headers(init?.headers).get("authorization")).toBe(
+			"Bearer gateway-key",
+		);
+		expect(resolved?.knownModels?.["vmc/team-alias"]).toBeDefined();
+	});
+
+	it("caches account rows per credential", async () => {
+		const fetchMock = stubFetch(() =>
+			Response.json({ object: "list", data: teamRows }),
+		);
+
+		for (const apiKey of ["first-key", "first-key", "second-key"]) {
+			await resolveProviderConfig(
+				"vercel-ai-gateway",
+				{ cacheTtlMs: 60_000 },
+				gatewayConfig({ apiKey }),
+			);
+		}
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 });

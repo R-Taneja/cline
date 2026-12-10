@@ -63,6 +63,16 @@ export async function fetchModelIdsFromSource(
 	providerId: string,
 	auth: ModelSourceAuth = {},
 ): Promise<string[]> {
+	return extractModelIdsFromPayload(
+		await fetchModelSourcePayload(url, auth),
+		providerId,
+	);
+}
+
+export async function fetchModelSourcePayload(
+	url: string,
+	auth: ModelSourceAuth = {},
+): Promise<unknown> {
 	// A model source may be a third-party public catalog. Only send provider
 	// credentials to its own origin, and do not follow authenticated redirects.
 	const headers = new Headers();
@@ -96,10 +106,7 @@ export async function fetchModelIdsFromSource(
 			`failed to fetch models from ${url}: HTTP ${response.status}`,
 		);
 	}
-	return extractModelIdsFromPayload(
-		(await response.json()) as unknown,
-		providerId,
-	);
+	return (await response.json()) as unknown;
 }
 
 function trimTrailingSlash(value: string): string {
